@@ -7,6 +7,7 @@ from loralib import apply_lora, mark_only_lora_as_trainable, get_lora_parameters
 
 from fs.utils.eval_utils import tokenize_texts, cls_acc
 from fs.utils.model_utils import trainable_norm_params, trainable_bias_params, num_params
+from utils.device import get_device_type_for_amp, should_use_grad_scaler
 
 
 def prepare_for_first_stage(clip_model, args):
@@ -58,8 +59,12 @@ class SingleStreamClassifier(nn.Module):
 
     def _init_classifier(self, template, classnames):
         with torch.no_grad():
-            texts = tokenize_texts(template=template, classnames=classnames)
-            with torch.amp.autocast('cuda'):
+            # Determine device from the model
+            device = next(self.clip_model.parameters()).device
+
+            texts = tokenize_texts(template=template, classnames=classnames, device=device)
+            # Use cpu device_type for autocast to be compatible with MPS
+            with torch.amp.autocast(device_type='cpu'):
                 class_embeddings = self.clip_model.encode_text(texts)
             class_embeddings = class_embeddings / class_embeddings.norm(dim=-1, keepdim=True)
         self.classifier = nn.Parameter(class_embeddings.float(), requires_grad=True)
@@ -86,9 +91,11 @@ class SingleStreamClassifier(nn.Module):
             classifier = self.inference_classifier
         else:
             # category-level inference; we only embed the categories that are not in the classifier already
+            device = next(self.clip_model.parameters()).device
             missing_classnames = [cat for cat in categories if cat not in self.cat2id]
-            texts = tokenize_texts(template=template, classnames=missing_classnames)
-            with torch.amp.autocast('cuda'):
+            texts = tokenize_texts(template=template, classnames=missing_classnames, device=device)
+            # Use cpu device_type for autocast to be compatible with MPS
+            with torch.amp.autocast(device_type='cpu'):
                 new_embeddings = self.clip_model.encode_text(texts)
             cat2new = {cat: new for cat, new in zip(missing_classnames, new_embeddings)}
             
@@ -115,69 +122,79 @@ class SingleStreamClassifier(nn.Module):
 
 @torch.no_grad()
 def evaluate_selective_inference(
-    model: SingleStreamClassifier, 
-    loader: torch.utils.data.DataLoader, 
-    template: str, 
-    classnames: list[str]
+    model: SingleStreamClassifier,
+    loader: torch.utils.data.DataLoader,
+    template: str,
+    classnames: list[str],
+    device: str = 'cuda'
 ):
     if hasattr(model, "inference_classifier"):
         delattr(model, "inference_classifier")
-    
+
     model.eval()
     acc = 0.
     tot_samples = 0
-    
+    device_type = get_device_type_for_amp(device)
+
     for i, (images, target) in enumerate(loader):
-        images, target = images.cuda(), target.cuda()
-        with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+        images, target = images.to(device), target.to(device)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
             logits = model.infer(
-                images, 
-                categories=classnames, 
-                template=template, 
+                images,
+                categories=classnames,
+                template=template,
             )
         acc += cls_acc(logits, target) * len(logits)
         tot_samples += len(logits)
-    
+
     acc /= tot_samples
     return acc
 
 
-def train_epoch_second_stage(model, optimizer, scheduler, scaler, train_loader, count_iters, total_iters):
+def train_epoch_second_stage(model, optimizer, scheduler, scaler, train_loader, count_iters, total_iters, device):
     model.train()
     acc_train = 0
     tot_samples = 0
     loss_epoch = 0.
+    device_type = get_device_type_for_amp(device)
 
     for i, (images, target) in enumerate(train_loader):
-        
-        # move data to GPU
-        images, target = images.cuda(), target.cuda()
+
+        # move data to device
+        images, target = images.to(device), target.to(device)
 
         # get both text and image features
-        with torch.amp.autocast('cuda', dtype=torch.float16):
+        with torch.amp.autocast(device_type, dtype=torch.float16):
             logits = model(images, no_grad_backbone=True)
-        
+
         # compute loss and backward with scaling
         loss = F.cross_entropy(logits, target)
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scale = scaler.get_scale()
-        scaler.update()
-        skip_lr_sched = (scale > scaler.get_scale())
+
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scale = scaler.get_scale()
+            scaler.update()
+            skip_lr_sched = (scale > scaler.get_scale())
+        else:
+            loss.backward()
+            optimizer.step()
+            skip_lr_sched = False
+
         if not skip_lr_sched:
             scheduler.step()
             count_iters += 1
         optimizer.zero_grad()
-        
+
         # compute accuracy and loss
         acc_train += cls_acc(logits, target) * target.shape[0]
         loss_epoch += loss.item() * target.shape[0]
         tot_samples += target.shape[0]
-        
+
         # check if we reached the total number of iterations
         if count_iters == total_iters:
             break
-        
+
     # print after each epoch
     if count_iters <= total_iters:
         acc_train /= tot_samples
@@ -189,54 +206,63 @@ def train_epoch_second_stage(model, optimizer, scheduler, scaler, train_loader, 
 
 
 
-def train_epoch(clip_model, optimizer, scheduler, scaler, train_loader, tokenized_texts, count_iters, total_iters, args):
+def train_epoch(clip_model, optimizer, scheduler, scaler, train_loader, tokenized_texts, count_iters, total_iters, args, device):
     clip_model.train()
     acc_train = 0
     tot_samples = 0
     loss_epoch = 0.
+    device_type = get_device_type_for_amp(device)
 
     text_context_manager = torch.no_grad if args.ln_modality == 'vision' else nullcontext
     vision_context_manager = torch.no_grad if args.ln_modality == 'text' else nullcontext
 
     for i, (images, target) in enumerate(train_loader):
-        
-        # move data to GPU
-        images, target = images.cuda(), target.cuda()
+
+        # move data to device
+        images, target = images.to(device), target.to(device)
+        tokenized_texts = tokenized_texts.to(device)
 
         # get both text and image features
         # wrapping the forward pass in autocast
-        with torch.amp.autocast('cuda', dtype=torch.float16):
+        with torch.amp.autocast(device_type, dtype=torch.float16):
             with text_context_manager():
                 text_features = clip_model.encode_text(tokenized_texts)
             with vision_context_manager():
                 image_features = clip_model.encode_image(images)
-        
+
         # well, you know that clip normalizes the features
         text_features = text_features / text_features.norm(dim=-1, keepdim=True)
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-        
+
         # compute loss and backward with scaling
         cosine_similarity = clip_model.logit_scale.exp() * image_features @ text_features.t()
         loss = F.cross_entropy(cosine_similarity, target)
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scale = scaler.get_scale()
-        scaler.update()
-        skip_lr_sched = (scale > scaler.get_scale())
+
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scale = scaler.get_scale()
+            scaler.update()
+            skip_lr_sched = (scale > scaler.get_scale())
+        else:
+            loss.backward()
+            optimizer.step()
+            skip_lr_sched = False
+
         if not skip_lr_sched:
             scheduler.step()
             count_iters += 1
         optimizer.zero_grad()
-        
+
         # compute accuracy and loss
         acc_train += cls_acc(cosine_similarity, target) * target.shape[0]
         loss_epoch += loss.item() * target.shape[0]
         tot_samples += target.shape[0]
-        
+
         # check if we reached the total number of iterations
         if count_iters == total_iters:
             break
-        
+
     # print after each epoch
     if count_iters <= total_iters:
         acc_train /= tot_samples
@@ -251,48 +277,57 @@ def train_epoch(clip_model, optimizer, scheduler, scaler, train_loader, tokenize
 def run_twostage(args, clip_model, logit_scale, dataset, train_loader, val_loader, test_loader):
     
     # train only layer-norm instances
+    from utils.device import get_device, get_device_type_for_amp, should_use_grad_scaler
+    device = get_device(args.device if hasattr(args, 'device') else 'auto')
+    print(f"Using device: {device}")
+
     clip_model, trainable_params = prepare_for_first_stage(clip_model, args)
-    clip_model = clip_model.float().cuda() 
-    print(f"Trainable parameters: {num_params(clip_model, trainable=True):,}")    
-    
+    clip_model = clip_model.float().to(device)
+    print(f"Trainable parameters: {num_params(clip_model, trainable=True):,}")
+
     optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.wd, betas=(0.9, 0.999))
     print(f"Using AdamW with lr={args.lr}, wd={args.wd}, betas=(0.9, 0.999).")
-    
+
     total_iters = args.n_iters * args.shots
     cosine_iters = int(total_iters*args.n_iters_frac)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, cosine_iters, eta_min=1e-6)
-    
-    # training 
-    scaler = torch.amp.GradScaler('cuda')
+
+    # training
+    device_type = get_device_type_for_amp(device)
+    scaler = torch.amp.GradScaler(device_type) if should_use_grad_scaler(device) else None
+    if scaler is None:
+        print("Note: GradScaler disabled (MPS/CPU)")
     count_iters = 0
 
     # we only need to tokenize once
     tokenized_texts = tokenize_texts(template=dataset.template[0], classnames=dataset.classnames)
 
-    # start training for a fixed number of gradient steps (total_iters)  
+    # start training for a fixed number of gradient steps (total_iters)
     while count_iters < cosine_iters:
         clip_model, count_iters = train_epoch(
-            clip_model, 
-            optimizer, 
-            scheduler, 
-            scaler, 
-            train_loader, 
-            tokenized_texts, 
-            count_iters, 
+            clip_model,
+            optimizer,
+            scheduler,
+            scaler,
+            train_loader,
+            tokenized_texts,
+            count_iters,
             cosine_iters,
-            args
+            args,
+            device
         )
 
         if args.debug: break
-    
+
     # once the first stage is done, we freeze everything and exploit the learned layer-norms
     model = SingleStreamClassifier(clip_model, dataset.classnames, template=dataset.template[0])
+    model = model.to(device)
     print("Initialized single stream classifier")
     optimizer = torch.optim.AdamW([model.classifier], lr=args.lr, weight_decay=args.wd, betas=(0.9, 0.999))
     print(f"[Second Stage] Using AdamW with lr={args.lr}, wd={args.wd}, betas=(0.9, 0.999).")
-    
-    # training 
-    scaler = torch.amp.GradScaler('cuda')
+
+    # training
+    scaler = torch.amp.GradScaler(device_type) if should_use_grad_scaler(device) else None
     second_stage_iters = total_iters - count_iters
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, second_stage_iters, eta_min=1e-6)
 
@@ -305,7 +340,8 @@ def run_twostage(args, clip_model, logit_scale, dataset, train_loader, val_loade
             scaler,
             train_loader,
             count_iters,
-            total_iters
+            total_iters,
+            device
         )
         if args.debug: break
 
@@ -314,10 +350,10 @@ def run_twostage(args, clip_model, logit_scale, dataset, train_loader, val_loade
     if args.setting == "base2new":
         # we have packed both base/new dataloaders into a single var for convenience
         test_base_loader, test_new_loader = test_loader
-        
+
         # evaluation on base classes
         acc_test_base = evaluate_selective_inference(
-            model, test_base_loader, template=dataset.template[0], classnames=dataset.test_classnames
+            model, test_base_loader, template=dataset.template[0], classnames=dataset.test_classnames, device=device
         )
         print("\n**** Final Test-Base accuracy: {:.2f}. ****\n".format(acc_test_base))
         

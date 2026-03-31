@@ -10,6 +10,7 @@ import numpy as np
 from datasets import build_dataset, build_dataloaders
 from fs import run_cliplora, run_ln_only, run_twostage
 from fs.utils import dump
+from utils.device import get_device
 
 # helper message from the '--mode' argument to parse
 MODE_HELPER = "Choose which experiment to run. Choices are:"
@@ -18,24 +19,37 @@ MODE_HELPER += "\t 2. 'ln_only': will do FSA by only tuning layer-normalization 
 MODE_HELPER += "\t 3. (default) 'twostage': will run 2SFS, and you can customize it with the --peft, --n_iters and --n_iters_frac arguments;"
 
 
-def reproducible_setup(seed):
+def reproducible_setup(seed, device='auto'):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
-    torch.use_deterministic_algorithms(True)
+
+    # Only set CUDA-specific settings if CUDA is available
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
+
+    print(f"Random seed set to {seed}")
+    print(f"Device: {device}")
 
 
 def get_arguments():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--config', type=str, default=None,
+                        help='Path to YAML config file')
     parser.add_argument('--seed', default=1, type=int)
-    
+
     # dataset arguments
     parser.add_argument('--root_path', type=str, default='', help="Root directory to where your datasets are stored.")
     parser.add_argument('--shots', type=int, required=True)
     parser.add_argument('--dataset', type=str, required=True)
+
+    # Device argument
+    parser.add_argument('--device', type=str, default='auto',
+                        choices=['auto', 'cuda', 'mps', 'cpu'],
+                        help='Device to use: auto (detect), cuda, mps, or cpu')
     
     # dataloading arguments
     parser.add_argument('--batch_size', default=32, type=int)
@@ -93,10 +107,37 @@ def get_arguments():
 
 def main(args):
     time_in = time.time()
-    reproducible_setup(args.seed)    
-    
+
+    # Load config if provided
+    if hasattr(args, 'config') and args.config:
+        from config import load_config, merge_configs
+        yaml_config = load_config(args.config)
+
+        # Handle experiments section
+        if 'experiments' in yaml_config:
+            # If config has experiments, check if dataset is in experiments
+            if hasattr(args, 'dataset') and args.dataset in yaml_config['experiments']:
+                exp_config = yaml_config['experiments'][args.dataset]
+                yaml_config.update(exp_config)
+            # Remove experiments section to avoid conflicts
+            yaml_config.pop('experiments', None)
+            # Remove datasets section to avoid conflicts
+            yaml_config.pop('datasets', None)
+
+        args_dict = merge_configs(args, yaml_config)
+        # Create new namespace with merged args
+        from argparse import Namespace
+        args = Namespace(**args_dict)
+        print(f"Loaded config from {args.config}")
+
+    # Detect device
+    device = get_device(args.device if hasattr(args, 'device') else 'auto')
+
+    reproducible_setup(args.seed, device)
+
     # initialize clip model
     clip_model, preprocess = clip.load(args.backbone)
+    clip_model = clip_model.to(device)
     clip_model.eval()
     logit_scale = 100 # clip-lora uses this one
         

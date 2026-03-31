@@ -1,0 +1,34 @@
+datasets:
+  damage_dataset:
+    name: "damage_dataset"
+    root: "/Users/emersonherreratolentino/www/laboratorio/dataset/damage_dataset"
+    classes:
+      - non_damage
+      - fires
+      - flood
+      - damaged_infrastructure
+      - damaged_nature
+      - human_damage
+    prompts:
+      english:
+        - "A photo of no damage, normal scene."
+        - "A photo of a fire."
+        - "A photo of a flood, water."
+        - "A photo of damaged infrastructure."
+        - "A photo of damaged nature."
+        - "A photo of human damage."
+    csv_files:
+      train: "train_data_clean.csv"
+      val: "val_data_clean.csv"
+      test: "test_data_clean.csv"
+
+  crisis_mmd:
+    name: "crisis_mmd"
+    root: "/Users/emersonherreratolentino/www/laboratorio/dataset/crisisMMD"
+    classes:
+      - informative
+      - not_informative
+    prompts:
+      english:
+        - "A photo of informative image showing disaster."
+        - "A photo of non-informative image with no disaster."

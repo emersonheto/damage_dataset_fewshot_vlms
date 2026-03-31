@@ -2,12 +2,13 @@ import os
 import clip
 import torch
 import os.path as osp
+from sklearn.metrics import precision_score, recall_score, f1_score
 
 
 def cls_acc(output, target, topk=1):
     pred = output.topk(topk, 1, True, True)[1].t()
     correct = pred.eq(target.view(1, -1).expand_as(pred))
-    acc = float(correct[: topk].reshape(-1).float().sum(0, keepdim=True).cpu().numpy())
+    acc = correct[: topk].reshape(-1).float().sum().item()
     acc = 100 * acc / target.shape[0]
     return acc
 
@@ -93,9 +94,112 @@ def evaluate(clip_model, loader, template, classnames):
     return acc
 
 
+def compute_metrics(predictions, targets, num_classes, average='macro'):
+    """
+    Compute accuracy, precision, recall, and F1 score.
+
+    Args:
+        predictions: Tensor of predicted labels (N,)
+        targets: Tensor of ground truth labels (N,)
+        num_classes: Total number of classes
+        average: 'macro' for all classes equally, 'micro' for global,
+                 'weighted' for support-weighted
+
+    Returns:
+        dict with accuracy, precision, recall, f1
+    """
+    preds_np = predictions.cpu().numpy()
+    targets_np = targets.cpu().numpy()
+
+    # Accuracy
+    accuracy = (preds_np == targets_np).mean() * 100
+
+    # Precision, Recall, F1
+    precision = precision_score(targets_np, preds_np, average=average, zero_division=0) * 100
+    recall = recall_score(targets_np, preds_np, average=average, zero_division=0) * 100
+    f1 = f1_score(targets_np, preds_np, average=average, zero_division=0) * 100
+
+    return {
+        'accuracy': accuracy,
+        f'{average}_precision': precision,
+        f'{average}_recall': recall,
+        f'{average}_f1': f1
+    }
+
+
+@torch.no_grad()
+def evaluate_with_metrics(clip_model, loader, template, classnames, device='cuda'):
+    """
+    Evaluate model and compute all metrics (Accuracy, Precision, Recall, F1).
+
+    Args:
+        clip_model: CLIP model
+        loader: DataLoader
+        template: Text template or list of prompts
+        classnames: List of class names
+        device: Device to run evaluation on
+
+    Returns:
+        dict with accuracy, precision, recall, f1
+    """
+    from utils.device import get_device_type_for_amp
+
+    clip_model.eval()
+
+    # Handle custom prompts (list) vs template (string with format)
+    if isinstance(template, list):
+        # Custom prompts (indexed list like DamageDataset)
+        texts = clip.tokenize(template).to(device)
+    else:
+        # Standard template format
+        texts = tokenize_texts(template, classnames, device=device)
+
+    device_type = get_device_type_for_amp(device)
+
+    with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+        class_embeddings = clip_model.encode_text(texts)
+    text_features = class_embeddings / class_embeddings.norm(dim=-1, keepdim=True)
+
+    all_preds = []
+    all_targets = []
+
+    for images, target in loader:
+        images = images.to(device)
+        target = target.to(device)
+
+        with torch.amp.autocast(device_type=device_type, dtype=torch.float16):
+            image_features = clip_model.encode_image(images)
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+
+        logits = image_features @ text_features.t()
+        preds = logits.argmax(dim=1)
+
+        all_preds.append(preds)
+        all_targets.append(target)
+
+    all_preds = torch.cat(all_preds)
+    all_targets = torch.cat(all_targets)
+
+    num_classes = len(classnames)
+    metrics = compute_metrics(all_preds, all_targets, num_classes, average='macro')
+
+    return metrics
+
+
 def tokenize_texts(template, classnames, device='cuda'):
-    texts = [template.format(classname.replace('_', ' ')) for classname in classnames]
-    tokenized_texts = clip.tokenize(texts).to(device)
+    # Handle both template string and list of prompts
+    if isinstance(template, str):
+        texts = [template.format(classname.replace('_', ' ')) for classname in classnames]
+    elif isinstance(template, list):
+        # Custom prompts (already formatted, one per class)
+        texts = template
+    else:
+        raise ValueError(f"template must be str or list, got {type(template)}")
+
+    tokenized_texts = clip.tokenize(texts)
+    # Only move to device if it's not cuda (to avoid CUDA errors on Mac)
+    if device != 'cuda':
+        tokenized_texts = tokenized_texts.to(device)
     return tokenized_texts 
 
 

@@ -1,0 +1,38 @@
+defaults:
+  # Model
+  backbone: "ViT-B/16"
+  mode: "twostage"
+  setting: "standard"
+  peft: "ln"
+  ln_modality: "both"
+
+  # Training
+  lr: 2e-4
+  wd: 1e-2
+  batch_size: 32
+  test_batch_size: 32
+  shots: 16
+
+  # 2SFS specific
+  n_iters: 300
+  n_iters_frac: 0.6
+
+  # System
+  workers: 8
+  seed: 1
+  device: "auto"  # auto, cuda, mps, cpu
+
+experiments:
+  damage_16shot:
+    dataset: "damage_dataset"
+    root_path: "/Users/emersonherreratolentino/www/laboratorio/dataset/damage_dataset"
+    shots: 16
+    batch_size: 32
+    mode: "twostage"
+
+  damage_debug:
+    dataset: "damage_dataset"
+    root_path: "/Users/emersonherreratolentino/www/laboratorio/dataset/damage_dataset"
+    shots: 2
+    batch_size: 8
+    debug: 1
