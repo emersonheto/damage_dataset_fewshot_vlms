@@ -1,3 +1,18 @@
+# Benchmark of Multimodal Vision-Language Models for Damage Detection
+
+Few-shot adaptation experiments for our paper presented at the LatinX in
+Computer Vision (LXCV) Workshop, CVPR 2026, by Mariana Risco Cosavalente,
+Emerson Herrera Tolentino and Prof. Claudio Jung (UFRGS).
+
+This repository extends the official code of *Rethinking Few-Shot Adaptation
+of Vision-Language Models in Two Stages* (Farina et al., CVPR 2025, MIT
+License). Our changes adapt the two-stage training and evaluation to damage
+detection: a damage dataset loader, YAML configuration for datasets and
+hyperparameters, device selection, extended evaluation metrics, and tests.
+The original README follows below.
+
+---
+
 <div align="center">
 <h2>CVPR 2025<br>Rethinking Few-Shot Adaptation of Vision-Language Models in Two Stages</h2>
 
