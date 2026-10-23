@@ -132,3 +132,7 @@ Please cite this work as follows if you find it useful!
   year={2025}
 }
 ```
+
+## Authors
+
+Mariana Risco Cosavalente, [Emerson Herrera Tolentino](https://portfolio.certilab.app) and Prof. Claudio Jung (UFRGS).
